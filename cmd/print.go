@@ -22,7 +22,7 @@ func printCmd() *cobra.Command {
 					return err
 				}
 			}
-			return p.Start()
+			return p.Start(cmd.Context())
 		},
 	}
 

@@ -28,6 +28,7 @@ package selphy
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -42,34 +43,20 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+
+	"github.com/tkalus-forks/selphy/internal/protocol"
 )
 
 const (
 	CPNP_ADDR = "255.255.255.255"
 	CPNP_PORT = 8609
-
-	CPNP_MSG_DISCOVER = 0x101
-	CPNP_MSG_STARTTCP = 0x110
-	CPNP_MSG_ID       = 0x130
-	CPNP_MSG_STATUS   = 0x120
-	CPNP_MSG_DATA     = 0x121
 )
 
 const DefaultDiscoverAddr = CPNP_ADDR
 
+const readTimeout = 2 * time.Second
+
 type cmd_handler func(head []byte, body []byte)
-
-func cpnp_packet(command int, payload []byte) []byte {
-	ret := make([]byte, 16, 10240)
-
-	copy(ret[0:], []byte("CPNP"))
-	binary.BigEndian.PutUint16(ret[4:], uint16(command))
-	binary.BigEndian.PutUint16(ret[14:], uint16(len(payload)))
-	ret = ret[:len(ret)+len(payload)]
-	copy(ret[16:], payload)
-
-	return ret
-}
 
 type device struct {
 	mac []byte
@@ -151,8 +138,12 @@ func (c *device) Close() {
 	}
 }
 
-func (c *device) wait() error {
+func (c *device) wait(ctx context.Context) error {
 	for !c.closed {
+		if err := ctx.Err(); err != nil {
+			c.Close()
+			return err
+		}
 		if c.tcps != nil {
 			if err := c.wait_tcp(); err != nil {
 				return err
@@ -168,14 +159,20 @@ func (c *device) wait() error {
 
 func (c *device) wait_udp() error {
 	buf := make([]byte, 5120, 5120)
+	if err := c.udps.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
+		return err
+	}
 	n, err := c.udps.Read(buf[0:])
 	if err != nil {
 		if c.closed {
 			return nil
 		}
+		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+			return nil
+		}
 		return err
 	}
-	if bytes.Compare(buf[0:4], []byte("CPNP")) != 0 {
+	if !bytes.Equal(buf[0:4], []byte(protocol.Magic)) {
 		fmt.Println("UDP protocol error!")
 	} else {
 		c.handle_message(buf[0:n])
@@ -185,9 +182,15 @@ func (c *device) wait_udp() error {
 
 func (c *device) wait_tcp() error {
 	buf := make([]byte, 5120, 5120)
+	if err := c.tcps.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
+		return err
+	}
 	n, err := c.tcps.Read(buf[0:])
 	if err != nil {
 		if c.closed {
+			return nil
+		}
+		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 			return nil
 		}
 		return err
@@ -199,7 +202,7 @@ func (c *device) wait_tcp() error {
 		return nil
 	}
 
-	if bytes.Compare(c.tcpbuf[0:4], []byte("CPNP")) != 0 {
+	if !bytes.Equal(c.tcpbuf[0:4], []byte(protocol.Magic)) {
 		fmt.Println("TCP protocol error!")
 		return nil
 	}
@@ -211,26 +214,40 @@ func (c *device) wait_tcp() error {
 	}
 
 	c.handle_message(c.tcpbuf[0:msglen])
-	buf = make([]byte, 0, 5120)
-	copy(buf[0:], c.tcpbuf[msglen:])
+	remaining := c.tcpbuf[msglen:]
+	buf = make([]byte, len(remaining), 5120)
+	copy(buf, remaining)
 	c.tcpbuf = buf
 	return nil
 }
 
 func (c *device) handle_message(buf []byte) {
+	if len(buf) < 16 {
+		return
+	}
 	cmdseq := binary.BigEndian.Uint16(buf[8:])
-	c.handlers[cmdseq](buf[0:16], buf[16:])
+	handler, ok := c.handlers[cmdseq]
+	if !ok {
+		return
+	}
+	handler(buf[0:16], buf[16:])
 	delete(c.handlers, cmdseq)
 }
 
 func (c *device) discover(cb func()) {
 	c.cb = cb
-	p := cpnp_packet(CPNP_MSG_DISCOVER, []byte{})
+	p := protocol.Packet(protocol.MsgDiscover, []byte{})
 	c.send(p, c.discover_reply)
 }
 
 func (c *device) discover_reply(head []byte, body []byte) {
+	if len(body) < 6 {
+		return
+	}
 	if body[4] == 6 {
+		if len(body) < 12 {
+			return
+		}
 		mac := ""
 		for i := 0; i < 6; i++ {
 			mac += fmt.Sprintf(":%02x", body[6+i])
@@ -239,30 +256,45 @@ func (c *device) discover_reply(head []byte, body []byte) {
 		fmt.Println("Found printer with MAC address", mac)
 	} /* else meh? */
 
-	if c.mac != nil && bytes.Compare(c.mac, body[6:12]) != 0 {
+	if len(body) < 12 {
+		return
+	}
+	if c.mac != nil && !bytes.Equal(c.mac, body[6:12]) {
 		fmt.Println("Not the MAC address we're looking for, " +
 			"waiting for more responses")
 		return
 	}
 
-	var ip net.IP = body[6+body[4] : 6+body[4]+body[5]]
+	macLen := int(body[4])
+	ipLen := int(body[5])
+	ipStart := 6 + macLen
+	ipEnd := ipStart + ipLen
+	if ipEnd > len(body) {
+		return
+	}
+	var ip net.IP = body[ipStart:ipEnd]
 	fmt.Println("Switching to IP address", ip.String())
 	c.dest.IP = ip
 
-	p := cpnp_packet(CPNP_MSG_ID, []byte{0, 0, 0, 0})
+	p := protocol.Packet(protocol.MsgID, []byte{0, 0, 0, 0})
 	c.send(p, c.id_reply)
 }
 
 func (c *device) id_reply(head []byte, body []byte) {
+	if len(body) < 2 {
+		return
+	}
 	props := string(body[2:])
 	for _, bit := range strings.Split(props, ";") {
 		if len(bit) > 0 {
-			kv := strings.Split(bit, ":")
-			c.props[kv[0]] = kv[1]
+			kv := strings.SplitN(bit, ":", 2)
+			if len(kv) == 2 {
+				c.props[kv[0]] = kv[1]
+			}
 		}
 	}
 
-	p := cpnp_packet(CPNP_MSG_STATUS, []byte{})
+	p := protocol.Packet(protocol.MsgStatus, []byte{})
 	c.send(p, c.status_reply)
 }
 
@@ -282,12 +314,15 @@ func (c *device) start_job(job *imgreader) {
 	utf16_write(b[0x008:0x048], "selphy.go")
 	utf16_write(b[0x048:0x088], u.Username)
 	utf16_write(b[0x088:0x188], fn)
-	p := cpnp_packet(CPNP_MSG_STARTTCP, b)
+	p := protocol.Packet(protocol.MsgStartTCP, b)
 
 	c.send(p, c.start_tcp)
 }
 
 func (c *device) start_tcp(head []byte, body []byte) {
+	if len(head) < 12 || len(body) < 6 {
+		return
+	}
 	c.jobseq = binary.BigEndian.Uint16(head[10:])
 
 	port := binary.BigEndian.Uint16(body[4:])
@@ -312,7 +347,7 @@ func (c *device) start_tcp(head []byte, body []byte) {
 }
 
 func (c *device) print_poll() {
-	p := cpnp_packet(CPNP_MSG_STATUS, []byte{})
+	p := protocol.Packet(protocol.MsgStatus, []byte{})
 	c.send(p, c.print_data_request)
 }
 
@@ -326,7 +361,7 @@ func (c *device) send_flags() {
 		binary.LittleEndian.PutUint32(b[0x12:], 2)
 	}
 
-	p := cpnp_packet(CPNP_MSG_DATA, b)
+	p := protocol.Packet(protocol.MsgData, b)
 	c.send(p, c.send_flags_cb)
 }
 
@@ -335,15 +370,15 @@ func (c *device) send_flags_cb(head []byte, body []byte) {
 }
 
 func (c *device) send_chunk() {
-	len := len(c.chunk)
-	if len > 4096 {
-		len = 4096
+	chunkLen := len(c.chunk)
+	if chunkLen > 4096 {
+		chunkLen = 4096
 	}
 
-	p := cpnp_packet(CPNP_MSG_DATA, c.chunk[0:len])
+	p := protocol.Packet(protocol.MsgData, c.chunk[0:chunkLen])
 	c.send(p, c.send_chunk_cb)
 
-	c.chunk = c.chunk[len:]
+	c.chunk = c.chunk[chunkLen:]
 }
 
 func (c *device) send_chunk_cb(head []byte, body []byte) {
@@ -363,12 +398,15 @@ func (c *device) job_done(head []byte, body []byte) {
 }
 
 func (c *device) print_data_request(head []byte, body []byte) {
+	if len(body) <= 0x12 {
+		return
+	}
 	state := int(body[0x12])
 	fmt.Println("state", state)
 
 	/* It frequently seems to repeat the last status response, I suppose
 	   that means it's still processing. Give it half a second. */
-	if bytes.Compare(c.last_status, body) == 0 {
+	if bytes.Equal(c.last_status, body) {
 		time.Sleep(200 * time.Millisecond)
 		c.print_poll()
 		return
@@ -386,6 +424,9 @@ func (c *device) print_data_request(head []byte, body []byte) {
 		c.send_flags()
 	case 0x02:
 		/* File data request */
+		if len(body) < 0x20 {
+			return
+		}
 		offset := binary.LittleEndian.Uint32(body[0x18:])
 		length := binary.LittleEndian.Uint32(body[0x1c:])
 		fmt.Println("Will send", length, "bytes starting from", offset)
@@ -400,7 +441,7 @@ func (c *device) print_data_request(head []byte, body []byte) {
 		b := make([]byte, 0x40)
 		binary.LittleEndian.PutUint32(b[0x04:], uint32(len(b)))
 		b[2] = 0x03 // Echo status code? No clue..
-		p := cpnp_packet(CPNP_MSG_DATA, b)
+		p := protocol.Packet(protocol.MsgData, b)
 		c.send(p, c.job_done)
 	}
 }
@@ -408,6 +449,9 @@ func (c *device) print_data_request(head []byte, body []byte) {
 func utf16_write(buf []byte, val string) {
 	enc := utf16.Encode([]rune(val))
 	for i, c := range enc {
+		if 2*i+1 >= len(buf) {
+			return
+		}
 		binary.BigEndian.PutUint16(buf[2*i:], uint16(c))
 	}
 }
@@ -511,9 +555,9 @@ func (p *Printer) AddJobPath(path string, border bool) error {
 	return nil
 }
 
-func (p *Printer) Start() error {
+func (p *Printer) Start(ctx context.Context) error {
 	p.dev.discover(p.start_job)
-	return p.dev.wait()
+	return p.dev.wait(ctx)
 }
 
 func (p *Printer) start_job() {
