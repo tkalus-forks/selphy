@@ -90,7 +90,7 @@ func new_device(printer_mac, printer_ip string) *device {
 	c := new(device)
 
 	if printer_mac != "" {
-		c.mac, err = hex.DecodeString(strings.Replace(printer_mac, ":", "", -1))
+		c.mac, err = hex.DecodeString(strings.ReplaceAll(printer_mac, ":", ""))
 		checkError(err)
 	}
 
@@ -159,7 +159,7 @@ func (c *device) wait(ctx context.Context) error {
 }
 
 func (c *device) wait_udp() error {
-	buf := make([]byte, 5120, 5120)
+	buf := make([]byte, 5120)
 	if err := c.udps.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
 		return err
 	}
@@ -182,7 +182,7 @@ func (c *device) wait_udp() error {
 }
 
 func (c *device) wait_tcp() error {
-	buf := make([]byte, 5120, 5120)
+	buf := make([]byte, 5120)
 	if err := c.tcps.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
 		return err
 	}
@@ -378,7 +378,7 @@ func (c *device) send_chunk_cb(head []byte, body []byte) {
 }
 
 func (c *device) job_done(head []byte, body []byte) {
-	c.tcps.Close()
+	_ = c.tcps.Close()
 	c.tcpd = nil
 	c.tcps = nil
 
@@ -502,7 +502,7 @@ func (r *imgreader) get_chunk(offset uint32, length uint32) []byte {
 	buf := make([]byte, len(head)+int(length))
 	copy(buf[0:], head)
 
-	r.fp.Seek(int64(offset), 0)
+	_, _ = r.fp.Seek(int64(offset), 0)
 	_, err := r.fp.Read(buf[len(head):])
 	checkError(err)
 
