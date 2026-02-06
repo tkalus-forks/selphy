@@ -24,13 +24,12 @@
 /* Maybe needless to say, this is my first time using Go. Apologies for
    not being bothered to split this into multiple files. */
 
-package main
+package selphy
 
 import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
-	"flag"
 	"fmt"
 	"image"
 	_ "image/jpeg"
@@ -55,6 +54,8 @@ const (
 	CPNP_MSG_STATUS   = 0x120
 	CPNP_MSG_DATA     = 0x121
 )
+
+const DefaultDiscoverAddr = CPNP_ADDR
 
 type cmd_handler func(head []byte, body []byte)
 
@@ -91,19 +92,21 @@ type device struct {
 	job *imgreader
 
 	cb func()
+
+	closed bool
 }
 
-func new_device(printer_mac, printer_ip *string) *device {
+func new_device(printer_mac, printer_ip string) *device {
 	var err error
 
 	c := new(device)
 
-	if *printer_mac != "" {
-		c.mac, err = hex.DecodeString(strings.Replace(*printer_mac, ":", "", -1))
+	if printer_mac != "" {
+		c.mac, err = hex.DecodeString(strings.Replace(printer_mac, ":", "", -1))
 		checkError(err)
 	}
 
-	c.dest, err = net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", *printer_ip, CPNP_PORT))
+	c.dest, err = net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", printer_ip, CPNP_PORT))
 	checkError(err)
 
 	c.udps, err = net.ListenUDP("udp", nil)
@@ -136,53 +139,82 @@ func (c *device) send(msg []byte, h cmd_handler) {
 	checkError(err)
 }
 
-func (c *device) wait() {
-	for {
-		if c.tcps != nil {
-			c.wait_tcp()
-		} else {
-			c.wait_udp()
-		}
+func (c *device) Close() {
+	c.closed = true
+	if c.tcps != nil {
+		_ = c.tcps.Close()
+		c.tcps = nil
+	}
+	if c.udps != nil {
+		_ = c.udps.Close()
+		c.udps = nil
 	}
 }
 
-func (c *device) wait_udp() {
+func (c *device) wait() error {
+	for !c.closed {
+		if c.tcps != nil {
+			if err := c.wait_tcp(); err != nil {
+				return err
+			}
+		} else {
+			if err := c.wait_udp(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *device) wait_udp() error {
 	buf := make([]byte, 5120, 5120)
 	n, err := c.udps.Read(buf[0:])
-	checkError(err)
+	if err != nil {
+		if c.closed {
+			return nil
+		}
+		return err
+	}
 	if bytes.Compare(buf[0:4], []byte("CPNP")) != 0 {
 		fmt.Println("UDP protocol error!")
 	} else {
 		c.handle_message(buf[0:n])
 	}
+	return nil
 }
 
-func (c *device) wait_tcp() {
+func (c *device) wait_tcp() error {
 	buf := make([]byte, 5120, 5120)
 	n, err := c.tcps.Read(buf[0:])
-	checkError(err)
+	if err != nil {
+		if c.closed {
+			return nil
+		}
+		return err
+	}
 	c.tcpbuf = c.tcpbuf[0 : len(c.tcpbuf)+n]
 	copy(c.tcpbuf[len(c.tcpbuf)-n:], buf[0:n])
 
 	if len(c.tcpbuf) < 16 {
-		return
+		return nil
 	}
 
 	if bytes.Compare(c.tcpbuf[0:4], []byte("CPNP")) != 0 {
 		fmt.Println("TCP protocol error!")
-		return
+		return nil
 	}
 
 	msglen := 16 + binary.BigEndian.Uint32(c.tcpbuf[12:])
 
 	if len(c.tcpbuf) < int(msglen) {
-		return
+		return nil
 	}
 
 	c.handle_message(c.tcpbuf[0:msglen])
 	buf = make([]byte, 0, 5120)
 	copy(buf[0:], c.tcpbuf[msglen:])
 	c.tcpbuf = buf
+	return nil
 }
 
 func (c *device) handle_message(buf []byte) {
@@ -388,23 +420,32 @@ type imgreader struct {
 	border bool
 }
 
-func new_imgreader(fn string) *imgreader {
+func new_imgreader(fn string) (*imgreader, error) {
 	r := new(imgreader)
 
 	r.fn = fn
-	r.fp, _ = os.Open(r.fn)
+	fp, err := os.Open(r.fn)
+	if err != nil {
+		return nil, err
+	}
+	r.fp = fp
 
-	fi, _ := r.fp.Stat()
+	fi, err := r.fp.Stat()
+	if err != nil {
+		return nil, err
+	}
 	r.fsize = fi.Size()
 
-	cfg, f, e := image.DecodeConfig(r.fp)
-	checkError(e)
+	cfg, f, err := image.DecodeConfig(r.fp)
+	if err != nil {
+		return nil, err
+	}
 	fmt.Printf("File %s, %s file, %d bytes, %d×%d\n", fn, f, r.fsize, cfg.Width, cfg.Height)
 
 	r.w = cfg.Width
 	r.h = cfg.Height
 
-	return r
+	return r, nil
 }
 
 func (r *imgreader) file_header(offset uint32, length uint32) []byte {
@@ -444,32 +485,44 @@ func (r *imgreader) get_chunk(offset uint32, length uint32) []byte {
 	return buf
 }
 
-type printer struct {
+type Printer struct {
 	dev  *device
 	jobs []*imgreader
 }
 
-func new_printer() *printer {
-	p := new(printer)
+func NewPrinter(printer_mac, printer_ip string) *Printer {
+	p := new(Printer)
 	p.jobs = make([]*imgreader, 0, 10)
+	p.dev = new_device(printer_mac, printer_ip)
 	return p
 }
 
-func (p *printer) add_job(job *imgreader) {
+func (p *Printer) addJob(job *imgreader) {
 	p.jobs = append(p.jobs, job)
 }
 
-func (p *printer) start() {
-	p.dev.discover(p.start_job)
-	p.dev.wait()
+func (p *Printer) AddJobPath(path string, border bool) error {
+	job, err := new_imgreader(path)
+	if err != nil {
+		return err
+	}
+	job.border = border
+	p.addJob(job)
+	return nil
 }
 
-func (p *printer) start_job() {
+func (p *Printer) Start() error {
+	p.dev.discover(p.start_job)
+	return p.dev.wait()
+}
+
+func (p *Printer) start_job() {
 	fmt.Println("It's a", p.dev.props["DES"])
 
 	if len(p.jobs) == 0 {
 		fmt.Println("Ran out of stuff to do, exiting")
-		os.Exit(0)
+		p.dev.Close()
+		return
 	}
 
 	job := p.jobs[0]
@@ -478,29 +531,9 @@ func (p *printer) start_job() {
 	p.jobs = p.jobs[1:]
 }
 
-func main() {
-	printer_mac := flag.String("printer_mac", "", "MAC address of printer")
-	printer_ip := flag.String("printer_ip", CPNP_ADDR, "IP addres of printer")
-	border := flag.Bool("border", false, "Allow white borders, don't crop")
-	flag.Parse()
-
-	p := new_printer()
-	for _, fn := range flag.Args() {
-		job := new_imgreader(fn)
-		job.border = *border
-		p.add_job(job)
-	}
-
-	p.dev = new_device(printer_mac, printer_ip)
-	p.start()
-
-	os.Exit(0)
-}
-
 func checkError(err error) {
 	if err != nil {
 		_, file, line, _ := runtime.Caller(1)
-		fmt.Fprintln(os.Stderr, "Fatal error at ", file, "line", line, err.Error())
-		os.Exit(1)
+		panic(fmt.Sprintf("fatal error at %s line %d: %s", file, line, err.Error()))
 	}
 }
