@@ -17,6 +17,7 @@ func printCmd() *cobra.Command {
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			p := selphy.NewPrinter(printerMAC, printerIP)
+			p.SetLogger(logger())
 			for _, path := range args {
 				if err := p.AddJobPath(path, border); err != nil {
 					return err

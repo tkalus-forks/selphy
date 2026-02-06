@@ -35,6 +35,8 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/user"
@@ -82,12 +84,15 @@ type device struct {
 	cb func()
 
 	closed bool
+
+	log *slog.Logger
 }
 
-func new_device(printer_mac, printer_ip string) *device {
+func new_device(printer_mac, printer_ip string, logger *slog.Logger) *device {
 	var err error
 
 	c := new(device)
+	c.log = logger
 
 	if printer_mac != "" {
 		c.mac, err = hex.DecodeString(strings.ReplaceAll(printer_mac, ":", ""))
@@ -178,7 +183,7 @@ func (c *device) wait_udp() error {
 		return err
 	}
 	if !transport.IsCPNP(buf[0:n]) {
-		fmt.Println("UDP protocol error!")
+		c.log.Debug("udp protocol error")
 	} else {
 		c.handle_message(buf[0:n])
 	}
@@ -203,7 +208,7 @@ func (c *device) wait_tcp() error {
 	messages, err := c.tcpbuf.Push(buf[0:n])
 	if err != nil {
 		if err == transport.ErrBadMagic {
-			fmt.Println("TCP protocol error!")
+			c.log.Debug("tcp protocol error")
 			return nil
 		}
 		return err
@@ -246,15 +251,14 @@ func (c *device) discover_reply(head []byte, body []byte) {
 			mac += fmt.Sprintf(":%02x", body[6+i])
 		}
 		mac = mac[1:]
-		fmt.Println("Found printer with MAC address", mac)
+		c.log.Info("found printer", "mac", mac)
 	} /* else meh? */
 
 	if len(body) < 12 {
 		return
 	}
 	if c.mac != nil && !bytes.Equal(c.mac, body[6:12]) {
-		fmt.Println("Not the MAC address we're looking for, " +
-			"waiting for more responses")
+		c.log.Debug("mac mismatch, waiting for more responses")
 		return
 	}
 
@@ -266,7 +270,7 @@ func (c *device) discover_reply(head []byte, body []byte) {
 		return
 	}
 	var ip net.IP = body[ipStart:ipEnd]
-	fmt.Println("Switching to IP address", ip.String())
+	c.log.Info("switching to ip address", "ip", ip.String())
 	c.dest.IP = ip
 
 	p := protocol.Packet(protocol.MsgID, []byte{0, 0, 0, 0})
@@ -321,11 +325,11 @@ func (c *device) start_tcp(head []byte, body []byte) {
 	port := binary.BigEndian.Uint16(body[4:])
 	if port == 0 {
 		/* TODO: Throw a big fat error. */
-		fmt.Println("Help! No TCP port to connect to..")
+		c.log.Warn("no tcp port to connect to")
 		return
 	}
 
-	fmt.Printf("Should connect to TCP %s:%d ... ", c.dest.IP, port)
+	c.log.Info("connecting to tcp", "ip", c.dest.IP.String(), "port", port)
 	c.tcpd = new(net.TCPAddr)
 	c.tcpd.IP = c.dest.IP
 	c.tcpd.Port = int(port)
@@ -333,7 +337,6 @@ func (c *device) start_tcp(head []byte, body []byte) {
 	var e error
 	c.tcps, e = net.DialTCP("tcp", nil, c.tcpd)
 	checkError(e)
-	fmt.Println("Done")
 
 	c.print_poll()
 }
@@ -394,7 +397,7 @@ func (c *device) print_data_request(head []byte, body []byte) {
 		return
 	}
 	state := int(body[0x12])
-	fmt.Println("state", state)
+	c.log.Debug("printer state", "state", state)
 
 	/* It frequently seems to repeat the last status response, I suppose
 	   that means it's still processing. Give it half a second. */
@@ -412,7 +415,7 @@ func (c *device) print_data_request(head []byte, body []byte) {
 		c.print_poll()
 	case 0x01:
 		/* Job flags */
-		fmt.Println("Sending flags")
+		c.log.Debug("sending flags")
 		c.send_flags()
 	case 0x02:
 		/* File data request */
@@ -421,14 +424,14 @@ func (c *device) print_data_request(head []byte, body []byte) {
 		}
 		offset := binary.LittleEndian.Uint32(body[0x18:])
 		length := binary.LittleEndian.Uint32(body[0x1c:])
-		fmt.Println("Will send", length, "bytes starting from", offset)
+		c.log.Debug("sending data chunk", "length", length, "offset", offset)
 
 		/* Save the whole chunk and have it sent in 4KB steps. */
 		c.chunk = c.job.get_chunk(offset, length)
 		c.send_chunk()
 	case 0x03:
 		/* DONE! */
-		fmt.Println("Job done, closing connection.")
+		c.log.Info("job done, closing connection")
 
 		b := make([]byte, 0x40)
 		binary.LittleEndian.PutUint32(b[0x04:], uint32(len(b)))
@@ -456,7 +459,7 @@ type imgreader struct {
 	border bool
 }
 
-func new_imgreader(fn string) (*imgreader, error) {
+func new_imgreader(fn string, logger *slog.Logger) (*imgreader, error) {
 	r := new(imgreader)
 
 	r.fn = fn
@@ -476,7 +479,7 @@ func new_imgreader(fn string) (*imgreader, error) {
 	if err != nil {
 		return nil, err
 	}
-	fmt.Printf("File %s, %s file, %d bytes, %d×%d\n", fn, f, r.fsize, cfg.Width, cfg.Height)
+	logger.Debug("image info", "file", fn, "format", f, "bytes", r.fsize, "width", cfg.Width, "height", cfg.Height)
 
 	r.w = cfg.Width
 	r.h = cfg.Height
@@ -524,13 +527,24 @@ func (r *imgreader) get_chunk(offset uint32, length uint32) []byte {
 type Printer struct {
 	dev  *device
 	jobs []*imgreader
+
+	log *slog.Logger
 }
 
 func NewPrinter(printer_mac, printer_ip string) *Printer {
 	p := new(Printer)
 	p.jobs = make([]*imgreader, 0, 10)
-	p.dev = new_device(printer_mac, printer_ip)
+	p.log = slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	p.dev = new_device(printer_mac, printer_ip, p.log)
 	return p
+}
+
+func (p *Printer) SetLogger(logger *slog.Logger) {
+	if logger == nil {
+		return
+	}
+	p.log = logger
+	p.dev.log = logger
 }
 
 func (p *Printer) addJob(job *imgreader) {
@@ -538,7 +552,7 @@ func (p *Printer) addJob(job *imgreader) {
 }
 
 func (p *Printer) AddJobPath(path string, border bool) error {
-	job, err := new_imgreader(path)
+	job, err := new_imgreader(path, p.log)
 	if err != nil {
 		return err
 	}
@@ -553,16 +567,18 @@ func (p *Printer) Start(ctx context.Context) error {
 }
 
 func (p *Printer) start_job() {
-	fmt.Println("It's a", p.dev.props["DES"])
+	if desc, ok := p.dev.props["DES"]; ok {
+		p.log.Info("printer", "model", desc)
+	}
 
 	if len(p.jobs) == 0 {
-		fmt.Println("Ran out of stuff to do, exiting")
+		p.log.Info("ran out of jobs, exiting")
 		p.dev.Close()
 		return
 	}
 
 	job := p.jobs[0]
-	fmt.Println("Will send", job.fn)
+	p.log.Info("sending job", "file", job.fn)
 	p.dev.start_job(job)
 	p.jobs = p.jobs[1:]
 }
