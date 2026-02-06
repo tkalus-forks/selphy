@@ -2,6 +2,7 @@ package transport_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"github.com/tkalus-forks/selphy/internal/protocol"
@@ -70,5 +71,37 @@ func TestReassemblerPush(t *testing.T) {
 				t.Fatalf("expected %d messages, got %d", tc.expected, count)
 			}
 		})
+	}
+}
+
+func TestReassemblerMalformedLength(t *testing.T) {
+	header := make([]byte, protocol.HeaderLen)
+	copy(header[0:4], []byte(protocol.Magic))
+	binary.BigEndian.PutUint16(header[4:6], protocol.MsgDiscover)
+	binary.BigEndian.PutUint32(header[12:16], 1000)
+
+	r := &transport.Reassembler{}
+	msgs, err := r.Push(header)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("expected no messages, got %d", len(msgs))
+	}
+}
+
+func TestReassemblerOversizedLength(t *testing.T) {
+	header := make([]byte, protocol.HeaderLen)
+	copy(header[0:4], []byte(protocol.Magic))
+	binary.BigEndian.PutUint16(header[4:6], protocol.MsgDiscover)
+	binary.BigEndian.PutUint32(header[12:16], 0xFFFFFFFF)
+
+	r := &transport.Reassembler{}
+	msgs, err := r.Push(header)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("expected no messages, got %d", len(msgs))
 	}
 }
