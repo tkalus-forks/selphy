@@ -45,6 +45,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/tkalus-forks/selphy/internal/protocol"
+	"github.com/tkalus-forks/selphy/internal/transport"
 )
 
 const (
@@ -66,7 +67,7 @@ type device struct {
 
 	tcps   *net.TCPConn
 	tcpd   *net.TCPAddr
-	tcpbuf []byte
+	tcpbuf transport.Reassembler
 
 	cmdseq   uint16
 	jobseq   uint16
@@ -172,7 +173,7 @@ func (c *device) wait_udp() error {
 		}
 		return err
 	}
-	if !bytes.Equal(buf[0:4], []byte(protocol.Magic)) {
+	if !transport.IsCPNP(buf[0:n]) {
 		fmt.Println("UDP protocol error!")
 	} else {
 		c.handle_message(buf[0:n])
@@ -195,29 +196,17 @@ func (c *device) wait_tcp() error {
 		}
 		return err
 	}
-	c.tcpbuf = c.tcpbuf[0 : len(c.tcpbuf)+n]
-	copy(c.tcpbuf[len(c.tcpbuf)-n:], buf[0:n])
-
-	if len(c.tcpbuf) < 16 {
-		return nil
+	messages, err := c.tcpbuf.Push(buf[0:n])
+	if err != nil {
+		if err == transport.ErrBadMagic {
+			fmt.Println("TCP protocol error!")
+			return nil
+		}
+		return err
 	}
-
-	if !bytes.Equal(c.tcpbuf[0:4], []byte(protocol.Magic)) {
-		fmt.Println("TCP protocol error!")
-		return nil
+	for _, msg := range messages {
+		c.handle_message(msg)
 	}
-
-	msglen := 16 + binary.BigEndian.Uint32(c.tcpbuf[12:])
-
-	if len(c.tcpbuf) < int(msglen) {
-		return nil
-	}
-
-	c.handle_message(c.tcpbuf[0:msglen])
-	remaining := c.tcpbuf[msglen:]
-	buf = make([]byte, len(remaining), 5120)
-	copy(buf, remaining)
-	c.tcpbuf = buf
 	return nil
 }
 
@@ -341,7 +330,6 @@ func (c *device) start_tcp(head []byte, body []byte) {
 	c.tcps, e = net.DialTCP("tcp", nil, c.tcpd)
 	checkError(e)
 	fmt.Println("Done")
-	c.tcpbuf = make([]byte, 0, 51200)
 
 	c.print_poll()
 }
