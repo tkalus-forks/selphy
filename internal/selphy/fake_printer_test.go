@@ -1,4 +1,4 @@
-package printertest
+package selphy_test
 
 import (
 	"encoding/binary"
@@ -13,7 +13,7 @@ import (
 
 const defaultProps = "DES:Canon Selphy Test;"
 
-type Options struct {
+type FakePrinterOptions struct {
 	UDPAddr string
 	MAC     net.HardwareAddr
 	Props   string
@@ -48,7 +48,7 @@ type FakePrinter struct {
 	tcpCount       int
 }
 
-func New(opts Options) *FakePrinter {
+func NewFakePrinter(opts FakePrinterOptions) *FakePrinter {
 	mac := opts.MAC
 	if len(mac) == 0 {
 		mac = net.HardwareAddr{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}

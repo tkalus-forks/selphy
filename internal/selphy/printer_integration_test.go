@@ -8,12 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tkalus-forks/selphy/internal/printertest"
 	"github.com/tkalus-forks/selphy/internal/selphy"
 )
 
 func TestPrinterWithFake(t *testing.T) {
-	fake := printertest.New(printertest.Options{ChunkLength: 32})
+	fake := NewFakePrinter(FakePrinterOptions{ChunkLength: 32})
 	printerAddr, err := fake.Start()
 	if err != nil {
 		t.Fatalf("start fake: %v", err)
