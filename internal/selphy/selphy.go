@@ -61,13 +61,35 @@ const readTimeout = 2 * time.Second
 
 type cmd_handler func(head []byte, body []byte)
 
+type UDPConn interface {
+	Read([]byte) (int, error)
+	WriteTo([]byte, net.Addr) (int, error)
+	SetReadDeadline(time.Time) error
+	Close() error
+}
+
+type TCPConn interface {
+	Read([]byte) (int, error)
+	Write([]byte) (int, error)
+	SetReadDeadline(time.Time) error
+	Close() error
+}
+
+type UDPListenFunc func(network string, laddr *net.UDPAddr) (UDPConn, error)
+type TCPDialFunc func(network string, laddr, raddr *net.TCPAddr) (TCPConn, error)
+
+type deviceDeps struct {
+	listenUDP UDPListenFunc
+	dialTCP   TCPDialFunc
+}
+
 type device struct {
 	mac []byte
 
-	udps *net.UDPConn
+	udps UDPConn
 	dest *net.UDPAddr
 
-	tcps   *net.TCPConn
+	tcps   TCPConn
 	tcpd   *net.TCPAddr
 	tcpbuf transport.Reassembler
 
@@ -86,13 +108,26 @@ type device struct {
 	closed bool
 
 	log *slog.Logger
+
+	deps deviceDeps
 }
 
-func new_device(printer_mac, printer_ip string, logger *slog.Logger) *device {
+func new_device(printer_mac, printer_ip string, logger *slog.Logger, deps deviceDeps) *device {
 	var err error
 
 	c := new(device)
 	c.log = logger
+	c.deps = deps
+	if c.deps.listenUDP == nil {
+		c.deps.listenUDP = func(network string, laddr *net.UDPAddr) (UDPConn, error) {
+			return net.ListenUDP(network, laddr)
+		}
+	}
+	if c.deps.dialTCP == nil {
+		c.deps.dialTCP = func(network string, laddr, raddr *net.TCPAddr) (TCPConn, error) {
+			return net.DialTCP(network, laddr, raddr)
+		}
+	}
 
 	if printer_mac != "" {
 		c.mac, err = hex.DecodeString(strings.ReplaceAll(printer_mac, ":", ""))
@@ -106,7 +141,7 @@ func new_device(printer_mac, printer_ip string, logger *slog.Logger) *device {
 	c.dest, err = net.ResolveUDPAddr("udp", printerAddr)
 	checkError(err)
 
-	c.udps, err = net.ListenUDP("udp", nil)
+	c.udps, err = c.deps.listenUDP("udp", nil)
 	checkError(err)
 
 	c.handlers = make(map[uint16]cmd_handler)
@@ -335,7 +370,7 @@ func (c *device) start_tcp(head []byte, body []byte) {
 	c.tcpd.Port = int(port)
 
 	var e error
-	c.tcps, e = net.DialTCP("tcp", nil, c.tcpd)
+	c.tcps, e = c.deps.dialTCP("tcp", nil, c.tcpd)
 	checkError(e)
 
 	c.print_poll()
@@ -529,14 +564,21 @@ type Printer struct {
 	jobs []*imgreader
 
 	log *slog.Logger
+
+	deps deviceDeps
 }
 
-func NewPrinter(printer_mac, printer_ip string) *Printer {
+func newPrinterWithDeps(printer_mac, printer_ip string, deps deviceDeps) *Printer {
 	p := new(Printer)
 	p.jobs = make([]*imgreader, 0, 10)
 	p.log = slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	p.dev = new_device(printer_mac, printer_ip, p.log)
+	p.deps = deps
+	p.dev = new_device(printer_mac, printer_ip, p.log, p.deps)
 	return p
+}
+
+func NewPrinter(printer_mac, printer_ip string) *Printer {
+	return newPrinterWithDeps(printer_mac, printer_ip, deviceDeps{})
 }
 
 func (p *Printer) SetLogger(logger *slog.Logger) {

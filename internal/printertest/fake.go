@@ -38,6 +38,14 @@ type FakePrinter struct {
 	done     chan struct{}
 
 	udpAddr string
+
+	lastUDPCmd     uint16
+	lastUDPPayload []byte
+	udpCount       int
+
+	lastTCPCmd     uint16
+	lastTCPPayload []byte
+	tcpCount       int
 }
 
 func New(opts Options) *FakePrinter {
@@ -132,6 +140,7 @@ func (p *FakePrinter) handleUDP(msg []byte, addr *net.UDPAddr) {
 	cmd := binary.BigEndian.Uint16(msg[4:6])
 	cmdSeq := binary.BigEndian.Uint16(msg[8:10])
 	jobSeq := binary.BigEndian.Uint16(msg[10:12])
+	p.recordUDP(cmd, msg[protocol.HeaderLen:])
 
 	switch cmd {
 	case protocol.MsgDiscover:
@@ -223,6 +232,7 @@ func (p *FakePrinter) handleTCP(conn net.Conn, msg []byte) {
 	cmd := binary.BigEndian.Uint16(msg[4:6])
 	cmdSeq := binary.BigEndian.Uint16(msg[8:10])
 	jobSeq := binary.BigEndian.Uint16(msg[10:12])
+	p.recordTCP(cmd, msg[protocol.HeaderLen:])
 
 	switch cmd {
 	case protocol.MsgStatus:
@@ -270,4 +280,32 @@ func (p *FakePrinter) replyTCP(conn net.Conn, cmd uint16, cmdSeq uint16, jobSeq 
 	binary.BigEndian.PutUint16(pkt[8:], cmdSeq)
 	binary.BigEndian.PutUint16(pkt[10:], jobSeq)
 	_, _ = conn.Write(pkt)
+}
+
+func (p *FakePrinter) recordUDP(cmd uint16, payload []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lastUDPCmd = cmd
+	p.lastUDPPayload = append([]byte(nil), payload...)
+	p.udpCount++
+}
+
+func (p *FakePrinter) recordTCP(cmd uint16, payload []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lastTCPCmd = cmd
+	p.lastTCPPayload = append([]byte(nil), payload...)
+	p.tcpCount++
+}
+
+func (p *FakePrinter) LastUDP() (uint16, []byte, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastUDPCmd, append([]byte(nil), p.lastUDPPayload...), p.udpCount
+}
+
+func (p *FakePrinter) LastTCP() (uint16, []byte, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastTCPCmd, append([]byte(nil), p.lastTCPPayload...), p.tcpCount
 }

@@ -44,4 +44,11 @@ func TestPrinterWithFake(t *testing.T) {
 	if err := p.Start(ctx); err != nil {
 		t.Fatalf("print: %v", err)
 	}
+
+	if _, _, count := fake.LastUDP(); count == 0 {
+		t.Fatalf("expected udp traffic")
+	}
+	if _, _, count := fake.LastTCP(); count == 0 {
+		t.Fatalf("expected tcp traffic")
+	}
 }
