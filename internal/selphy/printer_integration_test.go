@@ -5,7 +5,6 @@ import (
 	"image"
 	"image/png"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -15,10 +14,8 @@ import (
 
 func TestPrinterWithFake(t *testing.T) {
 	fake := printertest.New(printertest.Options{ChunkLength: 32})
-	if err := fake.Start(printertest.Options{UDPAddr: "127.0.0.1:8609"}); err != nil {
-		if strings.Contains(err.Error(), "address already in use") {
-			t.Skip("UDP port 8609 already in use")
-		}
+	printerAddr, err := fake.Start()
+	if err != nil {
 		t.Fatalf("start fake: %v", err)
 	}
 	defer fake.Close()
@@ -36,7 +33,7 @@ func TestPrinterWithFake(t *testing.T) {
 		t.Fatalf("close temp file: %v", err)
 	}
 
-	p := selphy.NewPrinter("", "127.0.0.1")
+	p := selphy.NewPrinter("", printerAddr)
 	if err := p.AddJobPath(file.Name(), false); err != nil {
 		t.Fatalf("add job: %v", err)
 	}

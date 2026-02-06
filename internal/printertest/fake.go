@@ -36,6 +36,8 @@ type FakePrinter struct {
 
 	listener net.Listener
 	done     chan struct{}
+
+	udpAddr string
 }
 
 func New(opts Options) *FakePrinter {
@@ -57,21 +59,22 @@ func New(opts Options) *FakePrinter {
 		props:       props,
 		chunkLength: chunkLength,
 		done:        make(chan struct{}),
+		udpAddr:     opts.UDPAddr,
 	}
 }
 
-func (p *FakePrinter) Start(opts Options) error {
-	addr := opts.UDPAddr
+func (p *FakePrinter) Start() (string, error) {
+	addr := p.udpAddr
 	if addr == "" {
-		addr = ":8609"
+		addr = "127.0.0.1:0"
 	}
 	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
-		return err
+		return "", err
 	}
 	conn, err := net.ListenUDP("udp", udpAddr)
 	if err != nil {
-		return err
+		return "", err
 	}
 	p.udpConn = conn
 	p.ip = conn.LocalAddr().(*net.UDPAddr).IP
@@ -81,7 +84,8 @@ func (p *FakePrinter) Start(opts Options) error {
 
 	go p.serveUDP()
 
-	return nil
+	udpLocal := conn.LocalAddr().(*net.UDPAddr)
+	return net.JoinHostPort(p.ip.String(), fmt.Sprintf("%d", udpLocal.Port)), nil
 }
 
 func (p *FakePrinter) Close() {

@@ -94,7 +94,11 @@ func new_device(printer_mac, printer_ip string) *device {
 		checkError(err)
 	}
 
-	c.dest, err = net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", printer_ip, CPNP_PORT))
+	printerAddr := printer_ip
+	if _, _, splitErr := net.SplitHostPort(printer_ip); splitErr != nil {
+		printerAddr = fmt.Sprintf("%s:%d", printer_ip, CPNP_PORT)
+	}
+	c.dest, err = net.ResolveUDPAddr("udp", printerAddr)
 	checkError(err)
 
 	c.udps, err = net.ListenUDP("udp", nil)
